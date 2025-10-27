@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""
+Script to find UK-based developers using the MCP SDK.
+Searches GitHub for repos related to MCP using multiple queries,
+extracts owner information, and filters by UK location.
+"""
+
+import requests
+import json
+import time
+from collections import defaultdict
+
+# GitHub API configuration
+GITHUB_TOKEN = "****************************************"
+API_BASE = "https://api.github.com"
+
+# UK location keywords
+UK_KEYWORDS = [
+    "london", "uk", "united kingdom", "england", "scotland", "wales",
+    "birmingham", "manchester", "leeds", "glasgow", "edinburgh",
+    "liverpool", "bristol", "sheffield", "cardiff", "belfast",
+    "newcastle", "nottingham", "brighton", "oxford", "cambridge"
+]
+
+def make_request(url, params=None):
+    """Make a request to the GitHub API with authentication."""
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    
+    response = requests.get(url, headers=headers, params=params)
+    
+    # Check rate limit
+    if response.status_code == 403 and 'X-RateLimit-Remaining' in response.headers:
+        reset_time = int(response.headers.get('X-RateLimit-Reset', 0))
+        print(f"Rate limit reached. Reset at: {reset_time}")
+        return None
+    
+    response.raise_for_status()
+    return response
+
+def is_uk_location(location):
+    """Check if location indicates UK residency."""
+    if not location:
+        return False
+    
+    location_lower = location.lower()
+    return any(keyword in location_lower for keyword in UK_KEYWORDS)
+
+def get_user_profile(username):
+    """Get user profile information from GitHub."""
+    url = f"{API_BASE}/users/{username}"
+    
+    try:
+        response = make_request(url)
+        if response:
+            return response.json()
+    except requests.exceptions.RequestException as e:
+        print(f"Error fetching profile for {username}: {e}")
+    
+    return None
+
+def search_repositories(query, per_page=100):
+    """Search for repositories using GitHub API."""
+    url = f"{API_BASE}/search/repositories"
+    params = {
+        "q": query,
+        "per_page": per_page,
+        "page": 1
+    }
+    
+    all_repos = []
+    
+    print(f"Searching GitHub for: {query}")
+    
+    while True:
+        try:
+            response = make_request(url, params=params)
+            
+            if not response:
+                break
+            
+            data = response.json()
+            
+            # Check if we have results
+            if 'items' not in data or len(data['items']) == 0:
+                break
+            
+            repos = data['items']
+            all_repos.extend(repos)
+            
+            print(f"  Found {len(repos)} repositories (total: {len(all_repos)})")
+            
+            # Check if there's a next page
+            if 'next' not in response.links:
+                break
+            
+            params['page'] += 1
+            
+            # Be respectful of rate limits
+            time.sleep(0.5)
+            
+        except requests.exceptions.RequestException as e:
+            print(f"Error searching repositories: {e}")
+            break
+    
+    return all_repos
+
+def main():
+    """Main execution function."""
+    import sys
+    
+    # Check for command-line argument to show all devs
+    show_all = '--all' in sys.argv
+    
+    # Define multiple search queries
+    queries = [
+        '"@modelcontextprotocol/sdk" language:TypeScript',
+        '"mcp" "server" language:TypeScript',
+        'mcp-server in:name language:TypeScript',
+        '"Model Context Protocol" language:TypeScript',
+        '"createServer" "mcp" language:TypeScript',
+        'mcp language:TypeScript (airtable OR notion OR slack OR github OR stripe)',
+        'mcp server language:TypeScript pushed:>2024-06-01'
+    ]
+    
+    # Search with all queries and combine results
+    all_repos = {}
+    query_repos = defaultdict(list)  # Track which queries found which repos
+    
+    for query in queries:
+        repos = search_repositories(query)
+        for repo in repos:
+            repo_url = repo['html_url']
+            # Track which query found this repo
+            query_repos[repo_url].append(query)
+            # Store repo (first occurrence wins if duplicates)
+            if repo_url not in all_repos:
+                all_repos[repo_url] = repo
+    
+    repos = list(all_repos.values())
+    
+    print(f"\nTotal unique repositories found: {len(repos)}")
+    print("\nAnalyzing owners for UK locations...\n")
+    
+    uk_devs = []
+    processed_users = set()  # Track processed users to avoid duplicate API calls
+    user_cache = {}  # Cache user profiles
+    
+    for repo in repos:
+        owner_login = repo['owner']['login']
+        
+        # Skip if we've already processed this user
+        if owner_login in processed_users:
+            continue
+        
+        processed_users.add(owner_login)
+        
+        # Get or use cached user profile
+        if owner_login not in user_cache:
+            user_profile = get_user_profile(owner_login)
+            if user_profile:
+                user_cache[owner_login] = user_profile
+            else:
+                continue
+        else:
+            user_profile = user_cache[owner_login]
+        
+        location = user_profile.get('location', '')
+        
+        # Check if location indicates UK
+        if is_uk_location(location):
+            # Get which queries found this repo
+            found_by = query_repos.get(repo['html_url'], [])
+            uk_devs.append({
+                'username': owner_login,
+                'location': location,
+                'repo_name': repo['name'],
+                'repo_url': repo['html_url'],
+                'owner_url': user_profile.get('html_url', ''),
+                'found_by': found_by
+            })
+            print(f"✓ {owner_login} ({location}): {repo['name']} [{len(found_by)} queries]")
+        else:
+            print(f"  {owner_login} ({location or 'No location'})")
+        
+        # Be respectful of rate limits
+        time.sleep(0.5)
+    
+    # Output results
+    print("\n" + "="*80)
+    print(f"Found {len(uk_devs)} UK-based developers using MCP SDK")
+    print("="*80 + "\n")
+    
+    if uk_devs:
+        print("UK-based developers:\n")
+        for dev in uk_devs:
+            print(f"Username: {dev['username']}")
+            print(f"Location: {dev['location']}")
+            print(f"Repository: {dev['repo_name']}")
+            print(f"Repo URL: {dev['repo_url']}")
+            print(f"Profile: https://github.com/{dev['username']}")
+            if dev.get('found_by'):
+                print(f"Found by queries: {len(dev['found_by'])}")
+            print("-" * 80)
+    else:
+        print("No UK-based developers found.")
+        print(f"\nRun with --all flag to see all developers: python3 find_uk_mcp_devs.py --all")
+    
+    # Save to JSON file
+    if uk_devs:
+        with open('uk_mcp_devs.json', 'w') as f:
+            json.dump(uk_devs, f, indent=2)
+        print(f"\nResults saved to 'uk_mcp_devs.json'")
+    
+    # Optionally show all repos found
+    if show_all and repos:
+        print("\n" + "="*80)
+        print(f"All repositories found:")
+        print("="*80 + "\n")
+        for repo in repos:
+            print(f"Repository: {repo['name']}")
+            print(f"URL: {repo['html_url']}")
+            print(f"Owner: {repo['owner']['login']}")
+            print(f"Language: {repo.get('language', 'N/A')}")
+            found_by = query_repos.get(repo['html_url'], [])
+            if found_by:
+                print(f"Found by {len(found_by)} queries")
+            print("-" * 80)
+    
+    # Print query summary
+    print("\n" + "="*80)
+    print("Query Summary:")
+    print("="*80)
+    for query in queries:
+        repos_count = sum(1 for urls in query_repos.values() if query in urls)
+        if repos_count > 0:
+            print(f"  {query}: {repos_count} repositories")
+
+if __name__ == "__main__":
+    main()
+
